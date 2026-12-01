@@ -7,6 +7,7 @@ namespace GiocoPlus\PrismPlus\Repository;
 use GiocoPlus\Mongodb\MongoDb;
 use GiocoPlus\Mongodb\MongoDbConst;
 use GiocoPlus\PrismPlus\Helper\Log;
+use GiocoPlus\PrismPlus\Service\CacheService;
 use GiocoPlus\PrismPlus\Service\OperatorCacheService;
 use Hyperf\Cache\Cache;
 use Hyperf\Contract\ConfigInterface;
@@ -168,44 +169,45 @@ class DbManager
     }
 
     /**
-     * Grabber MongoDb 的 Consul KV key
+     * Grabber MongoDb 的 global_params code
      */
-    const GRABBER_CONSUL_KEY = 'grabber_mongo';
+    const GRABBER_PARAMS_KEY = 'gfapi_grabber_mongo';
 
     /**
      * 選擇 Grabber MongoDb 資料庫
      *
-     * 連線資訊取自 Consul KV grabber_mongo，內容為 JSON。
+     * 連線資訊取自 global_params code=gfapi_grabber_mongo 的 params.v2（經 CacheService::globalParams，Redis 快取 24 小時）。
      * host 與 db_name 為必填字串；port 為 1-65535 的整數，預設 27017。
      * read_preference 預設 primary，可用值為 primary、primaryPreferred、secondary、secondaryPreferred、nearest。
      * 例如 {"host":"mongo","db_name":"grabber_prod","port":27017,"replica":"rs0","user":"user","password":"password","read_preference":"primary"}。
      * 亦支援多節點 replica set，host 以逗號分隔各節點（各節點自帶 port），replica set 名稱可用 replicaSet 或 replica 欄位。
      * 例如 {"host":"h1:27017,h2:27017,h3:27017","db_name":"grabber_prod","replicaSet":"rs0"}。
-     * 設定在 worker 第一次建立 pool 後固定，更新 Consul KV 後需重啟 worker 才會生效。
+     * 設定在 worker 第一次建立 pool 後固定，更新 global_params 後需清除 Redis 快取並重啟 worker 才會生效。
      *
      * @return MongoDb
      * @throws \Exception
      */
     public function grabberDb(): MongoDb {
-        $key = self::GRABBER_CONSUL_KEY;
+        $key = self::GRABBER_PARAMS_KEY;
         $pool = "db_{$key}";
         $config = ApplicationContext::getContainer()->get(ConfigInterface::class);
         if (!$config->has("mongodb.{$pool}")) {
-            $dbConn = json_decode($this->consulKV($key), true);
-            if (json_last_error() !== JSON_ERROR_NONE || !is_array($dbConn)) {
-                throw new \Exception("Consul KV [{$key}] JSON 格式錯誤");
+            $params = ApplicationContext::getContainer()->get(CacheService::class)->globalParams($key);
+            $dbConn = $params['v2'] ?? null;
+            if (!is_array($dbConn)) {
+                throw new \Exception("global_params [{$key}] 缺少 v2 設定");
             }
             foreach (['host', 'db_name'] as $field) {
                 if (!isset($dbConn[$field]) || !is_string($dbConn[$field]) || trim($dbConn[$field]) === '') {
-                    throw new \Exception("Consul KV [{$key}] {$field} 必須為非空字串");
+                    throw new \Exception("global_params [{$key}] {$field} 必須為非空字串");
                 }
             }
             if (isset($dbConn['port']) && (!is_int($dbConn['port']) || $dbConn['port'] < 1 || $dbConn['port'] > 65535)) {
-                throw new \Exception("Consul KV [{$key}] port 必須為 1-65535 的整數");
+                throw new \Exception("global_params [{$key}] port 必須為 1-65535 的整數");
             }
             foreach (['replica', 'replicaSet', 'user', 'password'] as $field) {
                 if (isset($dbConn[$field]) && !is_string($dbConn[$field])) {
-                    throw new \Exception("Consul KV [{$key}] {$field} 必須為字串");
+                    throw new \Exception("global_params [{$key}] {$field} 必須為字串");
                 }
             }
             $readPref = $dbConn['read_preference'] ?? MongoDbConst::ReadPrefPrimary;
@@ -216,7 +218,7 @@ class DbManager
                 MongoDbConst::ReadPrefSecondaryPreferred,
                 MongoDbConst::ReadPrefNearest,
             ], true)) {
-                throw new \Exception("Consul KV [{$key}] read_preference 無效");
+                throw new \Exception("global_params [{$key}] read_preference 無效");
             }
             $dbCfg = mongodb_pool_config(
                 str_replace(',', ';', $dbConn['host']),
